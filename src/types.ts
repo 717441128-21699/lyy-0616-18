@@ -22,6 +22,7 @@ export type MessageType =
   | 'hello'
   | 'welcome'
   | 'op'
+  | 'ops'
   | 'ack'
   | 'error'
   | 'presence';
@@ -41,7 +42,9 @@ export interface ServerMessage {
   clientId?: string;
   content?: string;
   version?: number;
+  baseVersion?: number;
   op?: StampedOp;
+  ops?: StampedOp[];
   error?: string;
   presence?: Map<string, { cursor: number; selection?: [number, number] }>;
   peers?: string[];

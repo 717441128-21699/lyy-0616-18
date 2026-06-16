@@ -11,7 +11,7 @@ export function applyOp(content: string, op: Op): string {
     case OpType.Delete: {
       const len = op.length || 0;
       if (op.position < 0 || op.position + len > content.length) {
-        throw new Error(`Invalid delete range: ${op.position}+${len}`);
+        throw new Error(`Invalid delete range: ${op.position}+${len} on content length ${content.length}`);
       }
       return content.slice(0, op.position) + content.slice(op.position + len);
     }
@@ -22,6 +22,13 @@ export function applyOp(content: string, op: Op): string {
     default:
       throw new Error(`Unknown op type: ${(op as Op).type}`);
   }
+}
+
+export function applyOps(content: string, ops: Op[]): string {
+  for (const op of ops) {
+    content = applyOp(content, op);
+  }
+  return content;
 }
 
 export function invertOp(op: Op, content: string): Op {
@@ -45,20 +52,46 @@ export function invertOp(op: Op, content: string): Op {
   }
 }
 
+function isNoop(op: Op): boolean {
+  if (op.type === OpType.Retain) return true;
+  if (op.type === OpType.Insert) return (op.chars || '').length === 0;
+  if (op.type === OpType.Delete) return (op.length || 0) === 0;
+  return false;
+}
+
+function sortForApply(ops: Op[]): Op[] {
+  const inserts: Op[] = [];
+  const deletes: Op[] = [];
+  const retains: Op[] = [];
+  for (const op of ops) {
+    if (op.type === OpType.Delete) deletes.push(op);
+    else if (op.type === OpType.Insert) inserts.push(op);
+    else retains.push(op);
+  }
+  deletes.sort((a, b) => b.position - a.position);
+  inserts.sort((a, b) => b.position - a.position);
+  return [...deletes, ...inserts, ...retains];
+}
+
+function compact(ops: Op[]): Op[] {
+  return sortForApply(ops.filter((op) => !isNoop(op)));
+}
+
 function transformInsertAgainstInsert(
   a: Op,
   b: Op,
-  priorityLeft: boolean
+  bHasPriority: boolean
 ): Op {
+  const bLen = (b.chars || '').length;
   if (a.position < b.position) {
     return a;
   }
   if (a.position > b.position) {
-    return { ...a, position: a.position + (b.chars || '').length };
+    return { ...a, position: a.position + bLen };
   }
-  return priorityLeft
-    ? a
-    : { ...a, position: a.position + (b.chars || '').length };
+  return bHasPriority
+    ? { ...a, position: a.position + bLen }
+    : a;
 }
 
 function transformInsertAgainstDelete(a: Op, b: Op): Op {
@@ -72,15 +105,33 @@ function transformInsertAgainstDelete(a: Op, b: Op): Op {
   return { ...a, position: b.position };
 }
 
-function transformDeleteAgainstInsert(a: Op, b: Op): Op {
+function transformDeleteAgainstInsert(a: Op, b: Op): Op[] {
+  const aLen = a.length || 0;
   const insertedLen = (b.chars || '').length;
-  if (b.position >= a.position + (a.length || 0)) {
-    return a;
+  const aEnd = a.position + aLen;
+
+  if (b.position >= aEnd) {
+    return [a];
   }
   if (b.position <= a.position) {
-    return { ...a, position: a.position + insertedLen };
+    return [{ ...a, position: a.position + insertedLen }];
   }
-  return { ...a, length: (a.length || 0) + insertedLen };
+
+  const leftLen = b.position - a.position;
+  const rightLen = aEnd - b.position;
+
+  const result: Op[] = [];
+  if (leftLen > 0) {
+    result.push({ type: OpType.Delete, position: a.position, length: leftLen });
+  }
+  if (rightLen > 0) {
+    result.push({
+      type: OpType.Delete,
+      position: a.position + leftLen + insertedLen,
+      length: rightLen,
+    });
+  }
+  return result;
 }
 
 function transformDeleteAgainstDelete(a: Op, b: Op): Op | null {
@@ -111,29 +162,37 @@ function transformDeleteAgainstDelete(a: Op, b: Op): Op | null {
   return { ...a, position: bStart, length: newLen };
 }
 
-export function transform(a: Op, b: Op, priorityLeft: boolean = true): Op {
+export function transform(a: Op, b: Op, bHasPriority: boolean = true): Op[] {
   if (a.type === OpType.Retain || b.type === OpType.Retain) {
-    return a;
+    return [a];
   }
 
   if (a.type === OpType.Insert && b.type === OpType.Insert) {
-    return transformInsertAgainstInsert(a, b, priorityLeft);
+    return compact([transformInsertAgainstInsert(a, b, bHasPriority)]);
   }
 
   if (a.type === OpType.Insert && b.type === OpType.Delete) {
-    return transformInsertAgainstDelete(a, b);
+    return compact([transformInsertAgainstDelete(a, b)]);
   }
 
   if (a.type === OpType.Delete && b.type === OpType.Insert) {
-    return transformDeleteAgainstInsert(a, b);
+    return compact(transformDeleteAgainstInsert(a, b));
   }
 
   if (a.type === OpType.Delete && b.type === OpType.Delete) {
     const result = transformDeleteAgainstDelete(a, b);
-    return result || { type: OpType.Retain, position: 0 };
+    return result ? compact([result]) : [];
   }
 
-  return a;
+  return [a];
+}
+
+export function transformOps(ops: Op[], b: Op, bHasPriority: boolean): Op[] {
+  const out: Op[] = [];
+  for (const op of ops) {
+    out.push(...transform(op, b, bHasPriority));
+  }
+  return compact(out);
 }
 
 export function transformOpAgainstHistory(
@@ -142,13 +201,49 @@ export function transformOpAgainstHistory(
   fromVersion: number,
   toVersion: number,
   clientId: string
-): Op {
-  let result = op;
+): Op[] {
+  let results: Op[] = [op];
   for (let v = fromVersion; v < toVersion; v++) {
     const concurrent = history[v];
     if (!concurrent) continue;
-    const priorityLeft = concurrent.clientId < clientId;
-    result = transform(result, concurrent.op, priorityLeft);
+    const bHasPriority = concurrent.clientId < clientId;
+    results = transformOps(results, concurrent.op, bHasPriority);
   }
-  return result;
+  return compact(results);
+}
+
+export function validateOpStrict(op: unknown): { ok: boolean; reason?: string } {
+  if (!op || typeof op !== 'object') {
+    return { ok: false, reason: 'op must be an object' };
+  }
+  const o = op as Record<string, unknown>;
+  if (typeof o.type !== 'string') {
+    return { ok: false, reason: 'op.type must be a string' };
+  }
+  if (typeof o.position !== 'number') {
+    return { ok: false, reason: 'op.position must be a number' };
+  }
+  if (!Number.isInteger(o.position)) {
+    return { ok: false, reason: `op.position must be an integer (got ${o.position})` };
+  }
+  if (o.position < 0) {
+    return { ok: false, reason: `op.position must be >= 0 (got ${o.position})` };
+  }
+  if (o.type === OpType.Insert) {
+    if (typeof o.chars !== 'string') {
+      return { ok: false, reason: 'insert op.chars must be a string' };
+    }
+  }
+  if (o.type === OpType.Delete) {
+    if (typeof o.length !== 'number') {
+      return { ok: false, reason: 'delete op.length must be a number' };
+    }
+    if (!Number.isInteger(o.length)) {
+      return { ok: false, reason: `op.length must be an integer (got ${o.length})` };
+    }
+    if (o.length < 0) {
+      return { ok: false, reason: `op.length must be >= 0 (got ${o.length})` };
+    }
+  }
+  return { ok: true };
 }

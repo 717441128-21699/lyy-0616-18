@@ -2,26 +2,13 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { ConnectionManager, ClientSession } from './connection';
 import { DocumentManager, Document } from './document';
 import { ClientMessage, ServerMessage, Op, OpType } from './types';
+import { validateOpStrict } from './ot';
 
 const PORT = Number(process.env.PORT) || 3001;
 const HEARTBEAT_INTERVAL = 30000;
 
-function validateOp(op: unknown): op is Op {
-  if (!op || typeof op !== 'object') return false;
-  const o = op as Record<string, unknown>;
-  if (typeof o.type !== 'string') return false;
-  if (typeof o.position !== 'number' || o.position < 0) return false;
-  if (o.type === OpType.Insert) {
-    return typeof o.chars === 'string';
-  }
-  if (o.type === OpType.Delete) {
-    return typeof o.length === 'number' && o.length >= 0;
-  }
-  return o.type === OpType.Retain;
-}
-
-function validateClientId(id: unknown): id is string {
-  return typeof id === 'string' && id.length > 0;
+function validateOp(op: unknown): { ok: boolean; reason?: string } {
+  return validateOpStrict(op);
 }
 
 function validateDocId(id: unknown): id is string {
@@ -177,10 +164,11 @@ class CollaborativeEditorServer {
       return;
     }
 
-    if (!validateOp(msg.op)) {
+    const check = validateOp(msg.op);
+    if (!check.ok) {
       this.connections.send(clientId, {
         type: 'error',
-        error: 'Invalid operation',
+        error: `Invalid operation: ${check.reason}`,
       });
       return;
     }
@@ -196,28 +184,42 @@ class CollaborativeEditorServer {
 
     const doc = this.documents.get(session.docId)!;
     try {
-      const stamped = doc.applyClientOp(clientId, msg.op, baseVersion);
+      const result = doc.applyClientOp(clientId, msg.op!, baseVersion);
 
       this.connections.send(clientId, {
         type: 'ack',
         docId: doc.id,
-        version: stamped.version + 1,
+        baseVersion: result.baseVersion,
+        version: result.finalVersion,
+        ops: result.appliedOps,
+        content: result.finalContent,
       });
 
-      this.connections.broadcastToDoc(
-        doc.id,
-        {
-          type: 'op',
-          docId: doc.id,
-          op: stamped,
-          version: stamped.version + 1,
-        },
-        clientId
-      );
+      if (result.appliedOps.length > 0) {
+        const broadcastMsg: ServerMessage =
+          result.appliedOps.length === 1
+            ? {
+                type: 'op',
+                docId: doc.id,
+                op: result.appliedOps[0],
+                version: result.finalVersion,
+              }
+            : {
+                type: 'ops',
+                docId: doc.id,
+                ops: result.appliedOps,
+                version: result.finalVersion,
+              };
 
+        this.connections.broadcastToDoc(doc.id, broadcastMsg, clientId);
+      }
+
+      const opSummary = result.appliedOps
+        .map((s) => `${s.op.type}@${s.op.position}${s.op.chars ? `("${s.op.chars}")` : (s.op.length ? `[${s.op.length}]` : '')}`)
+        .join(', ');
       console.log(
-        `[CollabEditor] Applied op ${stamped.op.type} at v${stamped.version} ` +
-          `by ${clientId} on ${doc.id}, new v=${doc.getVersion()}`
+        `[CollabEditor] Applied ${opSummary || 'no-op'} by ${clientId} on ${doc.id}, ` +
+          `v${result.baseVersion} -> v${result.finalVersion}, content="${result.finalContent}"`
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

@@ -1,9 +1,16 @@
 import { Op, StampedOp } from './types';
-import { applyOp, transformOpAgainstHistory } from './ot';
+import { applyOp, applyOps, transformOpAgainstHistory } from './ot';
 
 export interface PresenceState {
   cursor: number;
   selection?: [number, number];
+}
+
+export interface ApplyResult {
+  appliedOps: StampedOp[];
+  baseVersion: number;
+  finalVersion: number;
+  finalContent: string;
 }
 
 export class Document {
@@ -61,16 +68,18 @@ export class Document {
     clientId: string,
     op: Op,
     baseVersion: number
-  ): StampedOp {
+  ): ApplyResult {
     if (baseVersion < 0 || baseVersion > this.version) {
       throw new Error(
         `Invalid base version ${baseVersion}, current version is ${this.version}`
       );
     }
 
-    let transformed = op;
-    if (baseVersion < this.version) {
-      transformed = transformOpAgainstHistory(
+    let transformedOps: Op[];
+    if (baseVersion === this.version) {
+      transformedOps = [op];
+    } else {
+      transformedOps = transformOpAgainstHistory(
         op,
         this.history,
         baseVersion,
@@ -79,19 +88,45 @@ export class Document {
       );
     }
 
-    this.content = applyOp(this.content, transformed);
+    const baseVer = this.version;
+    const appliedOps: StampedOp[] = [];
+    const now = Date.now();
 
-    const stamped: StampedOp = {
-      op: transformed,
-      clientId,
-      version: this.version,
-      timestamp: Date.now(),
+    if (transformedOps.length === 0) {
+      this.history.push({
+        op: { type: 'retain' as any, position: 0 },
+        clientId,
+        version: this.version,
+        timestamp: now,
+      });
+      this.version += 1;
+      return {
+        appliedOps: [],
+        baseVersion: baseVer,
+        finalVersion: this.version,
+        finalContent: this.content,
+      };
+    }
+
+    for (const tOp of transformedOps) {
+      this.content = applyOp(this.content, tOp);
+      const stamped: StampedOp = {
+        op: tOp,
+        clientId,
+        version: this.version,
+        timestamp: now,
+      };
+      this.history.push(stamped);
+      appliedOps.push(stamped);
+      this.version += 1;
+    }
+
+    return {
+      appliedOps,
+      baseVersion: baseVer,
+      finalVersion: this.version,
+      finalContent: this.content,
     };
-
-    this.history.push(stamped);
-    this.version += 1;
-
-    return stamped;
   }
 
   getSnapshot() {
